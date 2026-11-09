@@ -1,6 +1,7 @@
 use anyhow::{Result, bail};
 use serde::Serialize;
 use std::collections::HashMap;
+use std::format;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
@@ -14,10 +15,18 @@ pub struct FileUsage {
     pub allocated_size_bytes: u64,
 }
 
+#[derive(Debug, Serialize)]
+pub struct FileTypeUsage {
+    pub extension: String,
+    pub files_count: u64,
+    pub size_bytes: u64,
+    pub allocated_size_bytes: u64,
+}
+
 /**
  * Represents the usage of a directory, including its path, total size, allocated size, and the files it contains.
  */
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Directoryusage {
     pub path: PathBuf,
     pub size_bytes: u64,
@@ -47,6 +56,9 @@ pub struct ScanReport {
     pub directories_scanned: u64,
     pub largest_files: Vec<FileUsage>,
     pub largest_directories: Vec<Directoryusage>,
+    pub all_directories: Vec<Directoryusage>,
+    pub all_files: Vec<FileUsage>,
+    pub file_type_breakdown: Vec<FileTypeUsage>,
     pub errors: Vec<ScanError>,
 }
 
@@ -68,6 +80,27 @@ fn get_allocated_size(metadata: &std::fs::Metadata) -> u64 {
     metadata.len()
 }
 
+pub fn format_size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+
+    let mut size = bytes as f64;
+    let mut unit_index = 0;
+
+    while size >= 1024.0 && unit_index < UNITS.len() - 1 {
+        size /= 1024.0;
+        unit_index += 1;
+    }
+
+    format!("{:.2} {}", size, UNITS[unit_index])
+}
+
+pub fn directory_depth(root: &Path, directory: &Path) -> usize {
+    directory
+        .strip_prefix(root)
+        .map(|relative_path| relative_path.components().count())
+        .unwrap_or(0)
+}
+
 pub fn scan_directory(root: impl AsRef<Path>, top_n: usize) -> Result<ScanReport> {
     let root = root.as_ref().to_path_buf();
     if !root.exists() || !root.is_dir() {
@@ -85,6 +118,7 @@ pub fn scan_directory(root: impl AsRef<Path>, top_n: usize) -> Result<ScanReport
 
     let mut largest_files: Vec<FileUsage> = Vec::new();
     let mut directory_sizes: HashMap<PathBuf, (u64, u64)> = HashMap::new();
+    let mut file_type_sizes: HashMap<String, (u64, u64, u64)> = HashMap::new();
 
     let mut errors: Vec<ScanError> = Vec::new();
 
@@ -131,6 +165,18 @@ pub fn scan_directory(root: impl AsRef<Path>, top_n: usize) -> Result<ScanReport
         let size = metadata.len();
         let allocated_size = get_allocated_size(&metadata);
 
+        let extension = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(|ext| format!(".{}", ext.to_lowercase()))
+            .unwrap_or_else(|| "[no extension]".to_string());
+
+        let usage = file_type_sizes.entry(extension).or_insert((0, 0, 0));
+
+        usage.0 += 1;
+        usage.1 += size;
+        usage.2 += allocated_size;
+
         total_size_bytes += size;
         total_allocated_size_bytes += allocated_size;
 
@@ -169,10 +215,20 @@ pub fn scan_directory(root: impl AsRef<Path>, top_n: usize) -> Result<ScanReport
 
     // Sort the largest files in descending order based on their size.
     largest_files.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
+
+    let all_files = largest_files
+        .iter()
+        .map(|file| FileUsage {
+            path: file.path.clone(),
+            size_bytes: file.size_bytes,
+            allocated_size_bytes: file.allocated_size_bytes,
+        })
+        .collect();
+
     largest_files.truncate(top_n);
 
     // Convert the directory aggregrates into a List.
-    let mut largest_directories: Vec<Directoryusage> = directory_sizes
+    let mut all_directories: Vec<Directoryusage> = directory_sizes
         .into_iter()
         .map(
             |(path, (size_bytes, allocated_size_bytes))| Directoryusage {
@@ -183,9 +239,23 @@ pub fn scan_directory(root: impl AsRef<Path>, top_n: usize) -> Result<ScanReport
         )
         .collect();
 
-    largest_directories.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
+    all_directories.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
+
+    let mut largest_directories = all_directories.clone();
 
     largest_directories.truncate(top_n);
+
+    let mut file_type_breakdown: Vec<FileTypeUsage> = file_type_sizes
+        .into_iter()
+        .map(|(extension, (count, size, allocated))| FileTypeUsage {
+            extension,
+            files_count: count,
+            size_bytes: size,
+            allocated_size_bytes: allocated,
+        })
+        .collect();
+
+    file_type_breakdown.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
 
     Ok(ScanReport {
         scan_root: root,
@@ -195,6 +265,9 @@ pub fn scan_directory(root: impl AsRef<Path>, top_n: usize) -> Result<ScanReport
         directories_scanned,
         largest_files,
         largest_directories,
+        all_directories,
+        all_files,
+        file_type_breakdown,
         errors,
     })
 }
